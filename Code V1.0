@@ -1,0 +1,1909 @@
+import time
+import threading
+import collections
+import json
+import smtplib
+from email.mime.text import MIMEText
+from gpiozero import Button
+from flask import Flask, render_template_string, jsonify, request
+
+# --- Configuration ---
+ANEMOMETER_PIN_1 = 17 # GPIO pin for the first anemometer
+ANEMOMETER_PIN_2 = 27 # GPIO pin for the second anemometer
+WIND_SPEED_CALIBRATION = 0.0875 # Corrected: 0.0875 meters/second per Hz (pulses/second) based on your sensor specs
+
+MEASUREMENT_INTERVAL = 5 # seconds - How often to calculate and update wind speed
+WEB_UPDATE_INTERVAL_MS = 2000 # milliseconds - How often the web page requests new data (e.g., 2000ms = 2 seconds)
+
+# --- Sensor Error Checking Configuration ---
+SENSOR_DIFFERENCE_THRESHOLD_MPH = 10.0 # Max allowed difference between sensors/average in MPH
+
+# --- Email Alert Configuration ---
+# IMPORTANT: Replace with your actual email details.
+# For Gmail, you might need to use an "App Password" if you have 2-Factor Authentication enabled.
+# See: https://support.google.com/accounts/answer/185833
+EMAIL_SENDER_ADDRESS = "anemometeralerts@gmail.com" # Your sending email address
+EMAIL_SENDER_PASSWORD = "mldq wpbc bhox yydw"   # Your email password or app password
+SMTP_SERVER = "smtp.gmail.com"                # Your SMTP server (e.g., "smtp.gmail.com")
+SMTP_PORT = 587                                 # Your SMTP port (usually 587 for TLS)
+
+EMAIL_COOLDOWN_SECONDS = 300 # 5 minutes cooldown between sending alert emails
+
+# --- Persistence File Paths ---
+EMAIL_ADDRESSES_FILE = "email_addresses.json" # File to store recipient email addresses
+APP_SETTINGS_FILE = "app_settings.json"       # File to store dashboard title, email alert toggle, and email gust threshold
+
+# --- Global Variables ---
+pulse_count_1 = 0
+pulse_count_2 = 0
+
+current_wind_speed_mps_1 = 0.0
+current_wind_speed_mph_1 = 0.0
+
+current_wind_speed_mps_2 = 0.0
+current_wind_speed_mph_2 = 0.0
+
+current_wind_speed_mps_avg = 0.0
+current_wind_speed_mph_avg = 0.0
+
+alarm_threshold_mph = 20.0
+alarm_active = False
+
+# Store last hour of data points for the graph (e.g., 3600 seconds / 5 second interval = 720 points)
+wind_speed_history = collections.deque(maxlen=(60 * 60) // MEASUREMENT_INTERVAL)
+gust_threshold_mph = 25.0
+gust_period_minutes = 10
+gust_count = 0
+
+alert_email_addresses = [] # List to store email addresses for alerts
+last_email_sent_time = 0 # Timestamp of the last sent email alert
+email_alert_sent_this_cycle = False # Flag for frontend to show modal only when email is sent
+email_alert_visual_active = False # New flag for continuous pulsing based on gust count
+
+# Sensor error states
+error_s1_avg = False
+error_s2_avg = False
+error_s1_s2 = False
+
+# Dashboard settings loaded from app_settings.json
+dashboard_title = "Anemometer Dashboard" # Default title
+email_alerts_enabled = True              # Default: Email alerts are enabled
+gust_alert_email_threshold_count = 5     # Default: Send email if gust_count reaches this number
+
+# --- Persistence Functions ---
+def load_email_addresses():
+    """Loads email addresses from the JSON file."""
+    global alert_email_addresses
+    try:
+        with open(EMAIL_ADDRESSES_FILE, 'r') as f:
+            loaded_data = json.load(f)
+            if isinstance(loaded_data, list): # Ensure loaded data is a list
+                alert_email_addresses = loaded_data
+                print(f"Successfully loaded email addresses from {EMAIL_ADDRESSES_FILE}: {alert_email_addresses}")
+            else:
+                print(f"Warning: {EMAIL_ADDRESSES_FILE} contained non-list data ({type(loaded_data).__name__}). Resetting to empty list. Content: {loaded_data}")
+                alert_email_addresses = [] # Reset if not a list
+    except FileNotFoundError:
+        print(f"File not found: {EMAIL_ADDRESSES_FILE}. Initializing with empty list.")
+        alert_email_addresses = []
+    except json.JSONDecodeError as e:
+        print(f"Error decoding JSON from {EMAIL_ADDRESSES_FILE}: {e}. Initializing with empty list.")
+        alert_email_addresses = []
+    except Exception as e:
+        print(f"An unexpected error occurred loading {EMAIL_ADDRESSES_FILE}: {e}. Initializing with empty list.")
+        alert_email_addresses = []
+
+def save_email_addresses():
+    """Saves email addresses to the JSON file."""
+    try:
+        with open(EMAIL_ADDRESSES_FILE, 'w') as f:
+            json.dump(alert_email_addresses, f, indent=4) # Use indent for readability
+        print(f"Successfully saved email addresses to {EMAIL_ADDRESSES_FILE}: {alert_email_addresses}")
+    except Exception as e:
+        print(f"CRITICAL ERROR: Failed to save email addresses to {EMAIL_ADDRESSES_FILE}: {e}")
+
+def load_app_settings():
+    """Loads dashboard title, email alert toggle, and email gust threshold from JSON file."""
+    global dashboard_title, email_alerts_enabled, gust_alert_email_threshold_count
+    try:
+        with open(APP_SETTINGS_FILE, 'r') as f:
+            settings = json.load(f)
+            if isinstance(settings, dict): # Ensure loaded data is a dict
+                dashboard_title = settings.get('dashboard_title', dashboard_title)
+                email_alerts_enabled = settings.get('email_alerts_enabled', email_alerts_enabled)
+                gust_alert_email_threshold_count = settings.get('gust_alert_email_threshold_count', gust_alert_email_threshold_count)
+                print(f"Successfully loaded app settings from {APP_SETTINGS_FILE}: {settings}")
+            else:
+                print(f"Warning: {APP_SETTINGS_FILE} contained non-dict data ({type(settings).__name__}). Resetting to default settings. Content: {settings}")
+                save_app_settings() # Overwrite with defaults if corrupted
+    except FileNotFoundError:
+        print(f"File not found: {APP_SETTINGS_FILE}. Creating with default settings.")
+        save_app_settings() # Create file with defaults
+    except json.JSONDecodeError as e:
+        print(f"Error decoding JSON from {APP_SETTINGS_FILE}: {e}. Overwriting with default settings.")
+        save_app_settings() # Overwrite corrupted file with defaults
+    except Exception as e:
+        print(f"An unexpected error occurred loading {APP_SETTINGS_FILE}: {e}. Overwriting with default settings.")
+        save_app_settings() # Overwrite with defaults
+
+def save_app_settings():
+    """Saves dashboard title, email alert toggle, and email gust threshold to JSON file."""
+    try:
+        settings = {
+            'dashboard_title': dashboard_title,
+            'email_alerts_enabled': email_alerts_enabled,
+            'gust_alert_email_threshold_count': gust_alert_email_threshold_count
+        }
+        with open(APP_SETTINGS_FILE, 'w') as f:
+            json.dump(settings, f, indent=4)
+        print(f"Successfully saved app settings to {APP_SETTINGS_FILE}: {settings}")
+    except Exception as e:
+        print(f"CRITICAL ERROR: Failed to save app settings to {APP_SETTINGS_FILE}: {e}")
+
+# --- Email Sending Function ---
+def send_gust_alert_email(recipient_email, gust_count_value, gust_threshold_value, gust_period_value):
+    """Sends a gust alert email to a single recipient."""
+    try:
+        msg = MIMEText(f"Wind Gust Alert!\n\n"
+                       f"Gusts detected: {gust_count_value} times\n"
+                       f"Threshold: {gust_threshold_value:.2f} mph\n"
+                       f"Period: {gust_period_value} minutes\n"
+                       f"Current Average Wind Speed: {current_wind_speed_mph_avg:.2f} mph\n"
+                       f"Time: {time.ctime()}")
+        msg['Subject'] = "Anemometer Gust Alert!"
+        msg['From'] = EMAIL_SENDER_ADDRESS
+        msg['To'] = recipient_email
+
+        with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
+            server.starttls() # Secure the connection
+            server.login(EMAIL_SENDER_ADDRESS, EMAIL_SENDER_PASSWORD)
+            server.send_message(msg)
+        print(f"Gust alert email sent to {recipient_email}")
+        return True
+    except Exception as e:
+        print(f"Failed to send email to {recipient_email}: {e}")
+        return False
+
+# --- GPIO Callbacks and Calculation Logic ---
+def pulse_detected_1():
+    """Increments pulse count for anemometer 1."""
+    global pulse_count_1
+    pulse_count_1 += 1
+
+def pulse_detected_2():
+    """Increments pulse count for anemometer 2."""
+    global pulse_count_2
+    pulse_count_2 += 1
+
+def calculate_and_update_wind_speed():
+    """
+    Calculates wind speed, updates global variables, and triggers alerts.
+    Runs in a separate thread.
+    """
+    global pulse_count_1, pulse_count_2
+    global current_wind_speed_mps_1, current_wind_speed_mph_1
+    global current_wind_speed_mps_2, current_wind_speed_mph_2
+    global current_wind_speed_mps_avg, current_wind_speed_mph_avg
+    global alarm_active, alarm_threshold_mph
+    global wind_speed_history, gust_threshold_mph, gust_period_minutes, gust_count
+    global last_email_sent_time, gust_alert_email_threshold_count, email_alert_sent_this_cycle, email_alert_visual_active, email_alerts_enabled
+    global error_s1_avg, error_s2_avg, error_s1_s2 # New error state variables
+
+    while True:
+        try:
+            time.sleep(MEASUREMENT_INTERVAL)
+
+            pulses_per_second_1 = pulse_count_1 / MEASUREMENT_INTERVAL
+            pulses_per_second_2 = pulse_count_2 / MEASUREMENT_INTERVAL
+
+            current_wind_speed_mps_1 = pulses_per_second_1 * WIND_SPEED_CALIBRATION
+            current_wind_speed_mps_2 = pulses_per_second_2 * WIND_SPEED_CALIBRATION
+
+            current_wind_speed_mph_1 = current_wind_speed_mps_1 * 2.23694
+            current_wind_speed_mph_2 = current_wind_speed_mps_2 * 2.23694
+
+            # Calculate average AFTER individual sensor speeds
+            current_wind_speed_mps_avg = (current_wind_speed_mps_1 + current_wind_speed_mps_2) / 2
+            current_wind_speed_mph_avg = current_wind_speed_mps_avg * 2.23694
+
+            # --- Alarm Logic ---
+            if current_wind_speed_mph_avg >= alarm_threshold_mph:
+                alarm_active = True
+            else:
+                alarm_active = False
+
+            # --- Gust Detection Logic ---
+            wind_speed_history.append(current_wind_speed_mph_avg)
+            required_history_points = (gust_period_minutes * 60) // MEASUREMENT_INTERVAL
+            relevant_history = collections.deque(list(wind_speed_history)[-required_history_points:])
+
+            gust_count = 0
+            for speed in relevant_history:
+                if speed >= gust_threshold_mph:
+                    gust_count += 1
+
+            # Reset the email sent flag at the start of each measurement cycle
+            email_alert_sent_this_cycle = False
+
+            # --- Email Alert Trigger Logic ---
+            current_time = time.time()
+            if email_alerts_enabled and gust_count >= gust_alert_email_threshold_count and (current_time - last_email_sent_time) > EMAIL_COOLDOWN_SECONDS:
+                print(f"Gust count ({gust_count}) exceeded email alert threshold ({gust_alert_email_threshold_count}). Sending email alerts...")
+                successful_sends = 0
+                for email in alert_email_addresses:
+                    if send_gust_alert_email(email, gust_count, gust_threshold_mph, gust_period_minutes):
+                        successful_sends += 1
+                if successful_sends > 0:
+                    last_email_sent_time = current_time # Update cooldown only if at least one email was successfully sent
+                    email_alert_sent_this_cycle = True # Set flag for frontend modal
+            # --- End Email Alert Trigger Logic ---
+
+            # --- Email Alert Visual Logic (Persistent Pulse) ---
+            if gust_count >= gust_alert_email_threshold_count:
+                email_alert_visual_active = True
+            else:
+                email_alert_visual_active = False
+            # --- End Email Alert Visual Logic ---
+
+            # --- Sensor Discrepancy Error Checking ---
+            # Only check if speeds are non-zero to avoid errors when sensors are idle
+            if current_wind_speed_mph_1 > 0.1 or current_wind_speed_mph_2 > 0.1: # Check if there's actual wind
+                error_s1_avg = abs(current_wind_speed_mph_1 - current_wind_speed_mph_avg) > SENSOR_DIFFERENCE_THRESHOLD_MPH
+                error_s2_avg = abs(current_wind_speed_mph_2 - current_wind_speed_mph_avg) > SENSOR_DIFFERENCE_THRESHOLD_MPH
+                error_s1_s2 = abs(current_wind_speed_mph_1 - current_wind_speed_mph_2) > SENSOR_DIFFERENCE_THRESHOLD_MPH
+            else: # If no wind, no discrepancy errors
+                error_s1_avg = False
+                error_s2_avg = False
+                error_s1_s2 = False
+
+            # Reset pulse counts for the next interval
+            pulse_count_1 = 0
+            pulse_count_2 = 0
+
+            # Print current values to console for debugging
+            print(f"Calculated: S1={current_wind_speed_mph_1:.2f}mph, S2={current_wind_speed_mph_2:.2f}mph, AVG={current_wind_speed_mph_avg:.2f}mph, Alarm={'ACTIVE' if alarm_active else 'Inactive'}, Gusts={gust_count}, Email Alerts Enabled={email_alerts_enabled}, Email Visual Active={email_alert_visual_active}")
+            print(f"Errors: S1-AVG={error_s1_avg}, S2-AVG={error_s2_avg}, S1-S2={error_s1_s2}")
+
+        except Exception as e:
+            print(f"Error during wind speed calculation: {e}")
+            # Optionally set speeds to 0 or a specific error value here
+            current_wind_speed_mph_1 = 0.0
+            current_wind_speed_mph_2 = 0.0
+            current_wind_speed_mph_avg = 0.0
+            alarm_active = False # Reset alarm on error
+            gust_count = 0 # Reset gust count on error
+            pulse_count_1 = 0 # Still reset counts to avoid stale data
+            pulse_count_2 = 0
+            email_alert_sent_this_cycle = False # Reset flag on error
+            email_alert_visual_active = False # Reset flag on error
+            error_s1_avg = False # Reset error flags on calculation error
+            error_s2_avg = False
+            error_s1_s2 = False
+
+# --- Flask App Setup ---
+app = Flask(__name__)
+
+# HTML template for the main dashboard
+HTML_TEMPLATE_LINES = [
+    "<!DOCTYPE html>",
+    "<html lang='en'>",
+    "<head>",
+    "    <meta charset='UTF-8'>",
+    "    <meta name='viewport' content='width=device-width, initial-scale=1.0'>",
+    "    <title>Anemometer Dashboard</title>",
+    "    <!-- Tailwind CSS CDN -->",
+    "    <script src='https://cdn.tailwindcss.com'></script>",
+    "    <style>",
+    "        body {",
+    "            font-family: 'Inter', sans-serif;",
+    "            background-color: #f0f4f8; /* Light blue-gray background */",
+    "            display: flex;",
+    "            justify-content: center;",
+    "            align-items: center; /* Center content vertically */",
+    "            min-height: 100vh;",
+    "            padding: 1.5rem; /* p-6 */",
+    "        }",
+    "        .dashboard-container {",
+    "            background-color: #ffffff;",
+    "            border-radius: 1.5rem; /* rounded-3xl */",
+    "            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04); /* shadow-2xl */",
+    "            padding: 2.5rem; /* p-10 */",
+    "            max-width: 1200px;",
+    "            width: 100%;",
+    "            display: grid;",
+    "            /* Define rows: auto for title, then 2 flexible rows for main content, auto for indicators, 2 flexible for bottom cards */",
+    "            grid-template-rows: auto repeat(2, 1fr) auto repeat(2, 1fr) auto; /* Added auto row for the toggle button */",
+    "            grid-template-columns: 1fr; /* Default single column for mobile */",
+    "            gap: 1.5rem; /* gap-6 */",
+    "        }",
+    "        /* Explicitly place the top elements for all screen sizes */",
+    "        .title-bar-container {",
+    "            grid-column: 1 / -1; /* Span all columns */",
+    "            grid-row: 1;",
+    "        }",
+    "",
+    "        @media (min-width: 768px) { /* md breakpoint */",
+    "            .dashboard-container {",
+    "                grid-template-columns: repeat(3, 1fr); /* 3 columns on medium screens */",
+    "            }",
+    "            .sensor-group {",
+    "                grid-column: 1;",
+    "                grid-row: 2 / span 2; /* Starts on row 2, spans 2 rows */",
+    "            }",
+    "            .main-card {",
+    "                grid-column: 2 / span 2;",
+    "                grid-row: 2 / span 2; /* Starts on row 2, spans 2 rows */",
+    "            }",
+    "            .error-indicators-group { /* New group for error indicators */",
+    "                grid-column: 1 / -1; /* Span all columns */",
+    "                grid-row: 4; /* Place in the new row 4 */",
+    "                display: flex;",
+    "                gap: 1.5rem;",
+    "                justify-content: space-around;",
+    "                align-items: center;",
+    "            }",
+    "            .error-indicator-card { /* Style for individual error indicator cards */",
+    "                flex: 1;",
+    "                padding: 0.75rem;",
+    "                border-radius: 0.75rem;",
+    "                font-weight: bold;",
+    "                color: white;",
+    "                display: flex;",
+    "                flex-direction: column;",
+    "                justify-content: center;",
+    "                align-items: center;",
+    "                min-width: 120px; /* Ensure they don't get too small */",
+    "                box-shadow: 0 2px 4px rgba(0,0,0,0.1);",
+    "            }",
+    "            /* New: Bottom panel container for settings/graph */",
+    "            #bottomPanelContainer {",
+    "                grid-column: 1 / -1; /* Span all columns */",
+    "                grid-row: 5 / span 2; /* Occupy rows 5 and 6 */",
+    "            }",
+    "            #toggleViewButtonContainer {",
+    "                grid-column: 1 / -1; /* Span all columns */",
+    "                grid-row: 7; /* Place in the new last row */",
+    "            }",
+    "        }",
+    "        @media (min-width: 1024px) { /* lg breakpoint - same as md for consistency and space */",
+    "            .dashboard-container {",
+    "                grid-template-columns: repeat(3, 1fr);",
+    "            }",
+    "            /* Top elements remain on row 1, spanning all columns */",
+    "            .sensor-group {",
+    "                grid-column: 1;",
+    "                grid-row: 2 / span 2;",
+    "            }",
+    "            .main-card {",
+    "                grid-column: 2 / span 2;",
+    "                grid-row: 2 / span 2;",
+    "            }",
+    "            .error-indicators-group {",
+    "                grid-column: 1 / -1;",
+    "                grid-row: 4;",
+    "            }",
+    "            #bottomPanelContainer {",
+    "                grid-column: 1 / -1;",
+    "                grid-row: 5 / span 2;",
+    "            }",
+    "            #toggleViewButtonContainer {",
+    "                grid-column: 1 / -1;",
+    "                grid-row: 7;",
+    "            }",
+    "        }",
+    "",
+    "        .card {",
+    "            background-color: #ffffff;",
+    "            border-radius: 1rem; /* rounded-xl */",
+    "            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06); /* shadow-md */",
+    "            padding: 1.5rem; /* p-6 */",
+    "            text-align: center;",
+    "            display: flex;",
+    "            flex-direction: column;",
+    "            justify-content: space-between;",
+    "        }",
+    "        .card-header {",
+    "            font-size: 1.5rem; /* text-2xl */",
+    "            font-weight: 700; /* font-bold */",
+    "            color: #4a5568; /* gray-700 */",
+    "            margin-bottom: 1rem; /* mb-4 */",
+    "        }",
+    "        /* Adjusted font sizes for better fit in the new layout */",
+    "        .speed-value-large {",
+    "            font-size: 4rem; /* text-5xl */",
+    "            font-weight: 800; /* font-extrabold */",
+    "            color: #1a202c; /* gray-900 */",
+    "        }",
+    "        .speed-value-medium {",
+    "            font-size: 2.5rem; /* text-4xl */",
+    "            font-weight: 700; /* font-bold */",
+    "            color: #1a202c; /* gray-900 */",
+    "        }",
+    "        .speed-unit {",
+    "            font-size: 1.25rem; /* text-xl */",
+    "            color: #4a5568; /* gray-700 */",
+    "            margin-top: 0.5rem; /* mt-2 */",
+    "        }",
+    "        .gradient-bg-blue {",
+    "            background: linear-gradient(to right bottom, #60a5fa, #3b82f6); /* blue-400 to blue-600 */",
+    "            color: #ffffff;",
+    "        }",
+    "        .gradient-bg-green {",
+    "            background: linear-gradient(to right bottom, #4ade80, #22c55e); /* green-400 to green-600 */",
+    "            color: #ffffff;",
+    "        }",
+    "        .alarm-indicator {",
+    "            padding: 0.5rem 1rem;",
+    "            border-radius: 0.5rem;",
+    "            font-weight: bold;",
+    "            display: inline-block;",
+    "            margin-top: 1rem;",
+    "        }",
+    "        .alarm-active {",
+    "            background-color: #ef4444; /* red-500 */",
+    "            color: #ffffff;",
+    "        }",
+    "        .alarm-inactive {",
+    "            background-color: #22c55e; /* green-500 */",
+    "            color: #ffffff;",
+    "        }",
+    "",
+    "        /* Alarm Pulse Animation */",
+    "        @keyframes pulse-red {",
+    "            0% { background-color: #ef4444; } /* red-500 */",
+    "            50% { background-color: #b91c1c; } /* red-700 */",
+    "            100% { background-color: #ef4444; }",
+    "        }",
+    "        .alarm-active-pulse {",
+    "            animation: pulse-red 1.5s infinite alternate; /* Adjust speed as needed */",
+    "        }",
+    "        .main-card.email-alert-pulse {",
+    "            animation: pulse-red 1.5s infinite alternate; /* Apply same pulse to main card */",
+    "        }",
+    "        /* Modal/Dialog Styles */",
+    "        .modal-overlay {",
+    "            position: fixed;",
+    "            top: 0; left: 0; right: 0; bottom: 0;",
+    "            background-color: rgba(0, 0, 0, 0.75);",
+    "            display: flex;",
+    "            justify-content: center;",
+    "            align-items: center;",
+    "            z-index: 1000;",
+    "            opacity: 0;",
+    "            visibility: hidden;",
+    "            transition: opacity 0.3s ease, visibility 0.3s ease;",
+    "        }",
+    "        .modal-overlay.show {",
+    "            opacity: 1;",
+    "            visibility: visible;",
+    "        }",
+    "        .modal-content {",
+    "            background-color: #ffffff;",
+    "            padding: 2rem;",
+    "            border-radius: 1rem;",
+    "            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);",
+    "            text-align: center;",
+    "            max-width: 400px;",
+    "            width: 90%;",
+    "            transform: translateY(-20px);",
+    "            transition: transform 0.3s ease;",
+    "        }",
+    "        .modal-overlay.show .modal-content {",
+    "            transform: translateY(0);",
+    "        }",
+    "        .modal-close-button {",
+    "            background-color: #60a5fa; /* blue-400 */",
+    "            color: white;",
+    "            padding: 0.5rem 1rem;",
+    "            border-radius: 0.5rem;",
+    "            margin-top: 1rem;",
+    "            cursor: pointer;",
+    "            transition: background-color 0.2s;",
+    "        }",
+    "        .modal-close-button:hover {",
+    "            background-color: #3b82f6; /* blue-500 */",
+    "        }",
+    "        /* Toggle Switch Styles */",
+    "        .sr-only {",
+    "            position: absolute;",
+    "            width: 1px;",
+    "            height: 1px;",
+    "            padding: 0;",
+    "            margin: -1px;",
+    "            overflow: hidden;",
+    "            clip: rect(0, 0, 0, 0);",
+    "            white-space: nowrap;",
+    "            border-width: 0;",
+    "        }",
+    "        .dot {",
+    "            transition: transform 0.2s ease-in-out, background-color 0.2s ease-in-out;",
+    "        }",
+    "        input:checked + .block {",
+    "            background-color: #3b82f6; /* blue-500 */",
+    "        }",
+    "        input:checked + .block + .dot {",
+    "            transform: translateX(100%);",
+    "            background-color: #ffffff;",
+    "        }",
+    "        /* Graph specific styles */",
+    "        #windSpeedChart {",
+    "            width: 100%;",
+    "            height: 100%; /* Make canvas fill its parent */",
+    "            background-color: #f8fafc; /* gray-50 */",
+    "            border-radius: 0.75rem; /* rounded-lg */",
+    "            margin-top: 1rem;",
+    "        }",
+    "        /* Ensure flex-grow works for inner content of cards */",
+    "        .card > div.flex-grow {",
+    "            flex-grow: 1;",
+    "            display: flex;",
+    "            flex-direction: column;",
+    "            justify-content: center;",
+    "            align-items: center;",
+    "        }",
+    "    </style>",
+    "</head>",
+    "<body class='selection:bg-blue-200'>",
+    "    <div class='dashboard-container'>",
+    "        <!-- Title Bar -->",
+    "        <div class='title-bar-container flex items-center justify-between p-4 bg-gray-50 rounded-lg shadow-inner mb-4'>",
+    "            <h1 id='dashboardTitleDisplay' class='text-3xl font-extrabold text-gray-800 flex-grow text-center'>",
+    "                {{ dashboard_title }}",
+    "            </h1>",
+    "            <div class='flex space-x-2'>",
+    "                <button id='editTitleButton' class='bg-gray-400 hover:bg-gray-500 text-white font-bold py-2 px-3 rounded-md transition duration-300 transform hover:scale-105 text-sm'>",
+    "                    Edit Title",
+    "                </button>",
+    "                <a href='/email_settings' class='bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-md transition duration-300 transform hover:scale-105'>",
+    "                    Email Settings",
+    "                </a>",
+    "            </div>",
+    "        </div>",
+    "",
+    "        <!-- Sensor Group (Stacked) -->",
+    "        <div class='sensor-group flex flex-col gap-6'>",
+    "            <!-- Sensor 1 Display -->",
+    "            <div class='card'>",
+    "                <h2 class='card-header'>Sensor 1</h2>",
+    "                <div class='speed-display gradient-bg-blue flex-grow'>",
+    "                    <p class='speed-value-medium' id='windSpeedDisplay1'>",
+    "                        0.00",
+    "                    </p>",
+    "                    <p class='speed-unit text-white'>mph</p>",
+    "                </div>",
+    "            </div>",
+    "",
+    "            <!-- Sensor 2 Display -->",
+    "            <div class='card'>",
+    "                <h2 class='card-header'>Sensor 2</h2>",
+    "                <div class='speed-display gradient-bg-blue flex-grow'>",
+    "                    <p class='speed-value-medium' id='windSpeedDisplay2'>",
+    "                        0.00",
+    "                    </p>",
+    "                    <p class='speed-unit text-white'>mph</p>",
+    "                </div>",
+    "            </div>",
+    "        </div>",
+    "",
+    "        <!-- Dashboard Header / Main Average Speed -->",
+    "        <div class='main-card card gradient-bg-green p-8 md:p-10 flex flex-col items-center justify-center'>",
+    "            <h1 class='text-4xl md:text-5xl font-extrabold mb-4'>",
+    "                Average Wind Speed",
+    "            </h1>",
+    "            <p class='speed-value-large' id='windSpeedDisplayAvg'>",
+    "                Loading...",
+    "            </p>",
+    "            <p class='speed-unit text-white'>mph</p>",
+    "            <p class='text-sm mt-4 opacity-80' id='lastUpdated'>",
+    "                Last updated: Never",
+    "            </p>",
+    "        </div>",
+    "",
+    "        <!-- New Error Indicators Group -->",
+    "        <div class='error-indicators-group'>",
+    "            <div id='errorIndicatorS1Avg' class='error-indicator-card bg-green-500'>",
+    "                <p class='text-lg'>Sensor 1 / Avg</p>",
+    "                <p class='text-sm'>(< {{ '%.1f'|format(SENSOR_DIFFERENCE_THRESHOLD_MPH) }} mph diff)</p>",
+    "            </div>",
+    "            <div id='errorIndicatorS2Avg' class='error-indicator-card bg-green-500'>",
+    "                <p class='text-lg'>Sensor 2 / Avg</p>",
+    "                <p class='text-sm'>(< {{ '%.1f'|format(SENSOR_DIFFERENCE_THRESHOLD_MPH) }} mph diff)</p>",
+    "            </div>",
+    "            <div id='errorIndicatorS1S2' class='error-indicator-card bg-green-500'>",
+    "                <p class='text-lg'>Sensor 1 / Sensor 2</p>",
+    "                <p class='text-sm'>(< {{ '%.1f'|format(SENSOR_DIFFERENCE_THRESHOLD_MPH) }} mph diff)</p>",
+    "            </div>",
+    "        </div>",
+    "",
+    "        <!-- New Bottom Panel Container (holds either settings or graph) -->",
+    "        <div id='bottomPanelContainer' class='col-span-full flex flex-col gap-6'>",
+    "            <!-- Settings Panel (default visible) -->",
+    "            <div id='settingsPanel' class='grid grid-cols-1 md:grid-cols-3 gap-6 h-full'>",
+    "                <!-- Alarm Settings Card -->",
+    "                <div class='card alarm-card col-span-1 flex flex-col' id='alarmCard'>",
+    "                    <h2 class='card-header'>Alarm Settings</h2>",
+    "                    <div class='mt-4 p-4 bg-gray-100 rounded-lg shadow-inner flex flex-col items-center justify-center flex-grow'>",
+    "                        <div class='flex items-center justify-center space-x-2 mb-4 w-full max-w-sm'>",
+    "                            <label for='alarmThreshold' class='text-gray-600 font-medium'>Threshold (mph):</label>",
+    "                            <input type='number' id='alarmThreshold' class='flex-grow p-2 border border-gray-300 rounded-md text-center focus:ring-blue-500 focus:border-blue-500' value='{{ alarm_threshold_mph }}' step='0.1'>",
+    "                            <button id='setAlarmButton' class='bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-md transition duration-300 transform hover:scale-105'>",
+    "                                Set",
+    "                            </button>",
+    "                        </div>",
+    "                        <div id='alarmStatus' class='alarm-indicator alarm-inactive'>",
+    "                            Alarm: Inactive",
+    "                        </div>",
+    "                    </div>",
+    "                </div>",
+    "",
+    "                <!-- Large Gust Display Card -->",
+    "                <div class='card large-gust-display-card col-span-1 flex flex-col'>",
+    "                    <h2 class='card-header'>Gusts Detected</h2>",
+    "                    <div class='flex-grow flex flex-col items-center justify-center'>",
+    "                        <p class='speed-value-large text-blue-600' id='gustCountLarge'>0</p>",
+    "                        <p class='text-sm text-gray-500 mt-2'>in last <span id='gustPeriodDisplay'>10</span> minutes</p>",
+    "                    </div>",
+    "                </div>",
+    "",
+    "                <!-- Gust Detection Settings Card -->",
+    "                <div class='card gust-settings-card col-span-1 flex flex-col'>",
+    "                    <h2 class='card-header'>Gust Settings</h2>",
+    "                    <div class='mt-4 p-4 bg-gray-100 rounded-lg shadow-inner flex flex-col items-center justify-center flex-grow'>",
+    "                        <div class='flex items-center justify-center space-x-2 mb-4 w-full max-w-sm'>",
+    "                            <label for='gustThreshold' class='text-gray-600 font-medium'>Gust Threshold (mph):</label>",
+    "                            <input type='number' id='gustThreshold' class='w-24 p-2 border border-gray-300 rounded-md text-center' value='{{ gust_threshold_mph }}' step='0.1'>",
+    "                        </div>",
+    "                        <div class='flex items-center justify-center space-x-2 mb-4 w-full max-w-sm'>",
+    "                            <label for='gustPeriod' class='text-gray-600 font-medium'>Period (min):</label>",
+    "                            <input type='number' id='gustPeriod' class='w-24 p-2 border border-gray-300 rounded-md text-center' value='{{ gust_period_minutes }}' step='1' min='1' max='60'>",
+    "                        </div>",
+    "                        <button id='setGustButton' class='bg-purple-600 hover:bg-purple-700 text-white font-bold py-2 px-4 rounded-md transition duration-300 transform hover:scale-105 mb-4'>",
+    "                            Set Gust Settings",
+    "                        </button>",
+    "                        <button id='resetGustsButton' class='bg-gray-500 hover:bg-gray-600 text-white font-bold py-2 px-4 rounded-md transition duration-300 transform hover:scale-105'>",
+    "                            Reset Gust Count",
+    "                        </button>",
+    "                        <div class='text-xl font-semibold text-gray-700 mt-4'>",
+    "                            Gusts Detected: <span id='gustCount' class='text-blue-600'>0</span>",
+    "                        </div>",
+    "                    </div>",
+    "                </div>",
+    "            </div>",
+    "",
+    "            <!-- Graph Panel (initially hidden) -->",
+    "            <div id='graphPanel' class='card hidden h-full flex-grow'>",
+    "                <h2 class='card-header'>Wind Speed History</h2>",
+    "                <canvas id='windSpeedChart' class='flex-grow'></canvas>",
+    "                <p class='text-sm text-gray-500 mt-2'>Last hour of average wind speed data.</p>",
+    "            </div>",
+    "        </div>",
+    "",
+    "        <!-- Toggle Button Container -->",
+    "        <div id='toggleViewButtonContainer' class='col-span-full flex justify-center mt-4'>",
+    "            <button id='toggleViewButton' class='bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-full transition duration-300 transform hover:scale-105 shadow-lg'>",
+    "                Show Graph",
+    "            </button>",
+    "        </div>",
+    "    </div>",
+    "",
+    "    <!-- Email Sent Confirmation Modal -->",
+    "    <div id='emailSentModal' class='modal-overlay'>",
+    "        <div class='modal-content'>",
+    "            <h3 class='text-2xl font-bold text-green-600 mb-4'>Email Alert Sent!</h3>",
+    "            <p class='text-gray-700'>A gust alert email has been successfully sent to the configured recipients.</p>",
+    "            <button id='closeModalButton' class='modal-close-button'>Close</button>",
+    "        </div>",
+    "    </div>",
+    "",
+    "    <!-- Generic Alert Modal -->",
+    "    <div id='genericAlertModal' class='modal-overlay'>",
+    "        <div class='modal-content'>",
+    "            <h3 id='genericAlertTitle' class='text-2xl font-bold text-red-600 mb-4'>Error</h3>",
+    "            <p id='genericAlertMessage' class='text-gray-700'></p>",
+    "            <button id='closeGenericAlertModalButton' class='modal-close-button'>Close</button>",
+    "        </div>",
+    "    </div>",
+    "",
+    "    <!-- Generic Confirm Modal -->",
+    "    <div id='genericConfirmModal' class='modal-overlay'>",
+    "        <div class='modal-content'>",
+    "            <h3 id='genericConfirmTitle' class='text-2xl font-bold text-blue-600 mb-4'>Confirm Action</h3>",
+    "            <p id='genericConfirmMessage' class='text-gray-700'></p>",
+    "            <div class='flex justify-center space-x-4 mt-4'>",
+    "                <button id='confirmYesButton' class='bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-md transition duration-300 transform hover:scale-105'>Yes</button>",
+    "                <button id='confirmNoButton' class='bg-red-500 hover:bg-red-600 text-white font-bold py-2 px-4 rounded-md transition duration-300 transform hover:scale-105'>No</button>",
+    "            </div>",
+    "        </div>",
+    "    </div>",
+    "",
+    "    <script>",
+    "        const dashboardTitleDisplay = document.getElementById('dashboardTitleDisplay');",
+    "        const editTitleButton = document.getElementById('editTitleButton');",
+    "",
+    "        const alarmThresholdInput = document.getElementById('alarmThreshold');",
+    "        const setAlarmButton = document.getElementById('setAlarmButton');",
+    "        const alarmStatusDisplay = document.getElementById('alarmStatus');",
+    "        const alarmCard = document.getElementById('alarmCard');",
+    "",
+    "        const gustThresholdInput = document.getElementById('gustThreshold');",
+    "        const gustPeriodInput = document.getElementById('gustPeriod');",
+    "        const setGustButton = document.getElementById('setGustButton');",
+    "        const gustCountDisplay = document.getElementById('gustCount');",
+    "        const gustCountLargeDisplay = document.getElementById('gustCountLarge');",
+    "        const gustPeriodDisplay = document.getElementById('gustPeriodDisplay');",
+    "        const resetGustsButton = document.getElementById('resetGustsButton');",
+    "",
+    "        const mainCard = document.querySelector('.main-card'); // Get the main average speed card",
+    "        const emailSentModal = document.getElementById('emailSentModal');",
+    "        const closeModalButton = document.getElementById('closeModalButton');",
+    "",
+    "        // Error Indicator elements",
+    "        const errorIndicatorS1Avg = document.getElementById('errorIndicatorS1Avg');",
+    "        const errorIndicatorS2Avg = document.getElementById('errorIndicatorS2Avg');",
+    "        const errorIndicatorS1S2 = document.getElementById('errorIndicatorS1S2');",
+    "",
+    "        // New: Toggle and Panel elements",
+    "        const settingsPanel = document.getElementById('settingsPanel');",
+    "        const graphPanel = document.getElementById('graphPanel');",
+    "        const toggleViewButton = document.getElementById('toggleViewButton');",
+    "        let showGraph = false; // Initial state: show settings, hide graph",
+    "",
+    "        // Graph elements",
+    "        const windSpeedChartCanvas = document.getElementById('windSpeedChart');",
+    "        const ctx = windSpeedChartCanvas.getContext('2d');",
+    "        let historicalData = []; // Store historical wind speeds",
+    "        const maxDataPoints = (60 * 60) / {{ MEASUREMENT_INTERVAL }}; // Max points for 1 hour",
+    "",
+    "        // Generic Alert Modal elements",
+    "        const genericAlertModal = document.getElementById('genericAlertModal');",
+    "        const genericAlertTitle = document.getElementById('genericAlertTitle');",
+    "        const genericAlertMessage = document.getElementById('genericAlertMessage');",
+    "        const closeGenericAlertModalButton = document.getElementById('closeGenericAlertModalButton');",
+    "",
+    "        // Generic Confirm Modal elements",
+    "        const genericConfirmModal = document.getElementById('genericConfirmModal');",
+    "        const genericConfirmTitle = document.getElementById('genericConfirmTitle');",
+    "        const genericConfirmMessage = document.getElementById('genericConfirmMessage');",
+    "        const confirmYesButton = document.getElementById('confirmYesButton');",
+    "        const confirmNoButton = document.getElementById('confirmNoButton');",
+    "        let confirmResolve;",
+    "",
+    "        let titleEditMode = false; // To track if title is being edited",
+    "",
+    "        // Function to show custom alert modal",
+    "        function showAlert(title, message, isError = true) {",
+    "            genericAlertTitle.textContent = title;",
+    "            genericAlertMessage.textContent = message;",
+    "            if (isError) {",
+    "                genericAlertTitle.classList.remove('text-green-600');",
+    "                genericAlertTitle.classList.add('text-red-600');",
+    "            } else {",
+    "                genericAlertTitle.classList.remove('text-red-600');",
+    "                genericAlertTitle.classList.add('text-green-600');",
+    "            }",
+    "            genericAlertModal.classList.add('show');",
+    "            // Automatically hide after 4 seconds",
+    "            setTimeout(() => {",
+    "                genericAlertModal.classList.remove('show');",
+    "            }, 4000);",
+    "        }",
+    "",
+    "        // Function to show custom confirm modal",
+    "        function showConfirm(title, message) {",
+    "            genericConfirmTitle.textContent = title;",
+    "            genericConfirmMessage.textContent = message;",
+    "            genericConfirmModal.classList.add('show');",
+    "",
+    "            return new Promise(resolve => {",
+    "                confirmResolve = resolve;",
+    "            });",
+    "        }",
+    "",
+    "        // Helper to update error indicator colors",
+    "        function updateErrorIndicator(element, isError) {",
+    "            if (isError) {",
+    "                element.classList.remove('bg-green-500');",
+    "                element.classList.add('bg-red-500');",
+    "            } else {",
+    "                element.classList.remove('bg-red-500');",
+    "                element.classList.add('bg-green-500');",
+    "            }",
+    "        }",
+    "",
+    "        // --- Graph Drawing Functions ---",
+    "        function drawGraph() {",
+    "            if (!windSpeedChartCanvas || !ctx) return; // Ensure canvas and context are available",
+    "",
+    "            // Set canvas size to match its display size for sharp rendering",
+    "            windSpeedChartCanvas.width = windSpeedChartCanvas.offsetWidth;",
+    "            windSpeedChartCanvas.height = windSpeedChartCanvas.offsetHeight;",
+    "",
+    "            const width = windSpeedChartCanvas.width;",
+    "            const height = windSpeedChartCanvas.height;",
+    "            // Increased padding to give more room for Y-axis labels",
+    "            const padding = 60; ",
+    "",
+    "            ctx.clearRect(0, 0, width, height);",
+    "            ctx.fillStyle = '#f8fafc'; // Match card background",
+    "            ctx.fillRect(0, 0, width, height);",
+    "",
+    "            if (historicalData.length === 0) {",
+    "                ctx.fillStyle = '#4a5568';",
+    "                ctx.font = '16px Inter, sans-serif';",
+    "                ctx.textAlign = 'center';",
+    "                ctx.fillText('No data available for graph yet.', width / 2, height / 2);",
+    "                return;",
+    "            }",
+    "",
+    "            // Find min/max values for scaling Y-axis",
+    "            const maxSpeed = Math.max(...historicalData, 10); // Ensure at least 10mph scale",
+    "            const minSpeed = Math.min(...historicalData, 0); // Ensure at least 0mph",
+    "            const yAxisRange = maxSpeed - minSpeed;",
+    "",
+    "            // Draw Y-axis and labels",
+    "            ctx.beginPath();",
+    "            ctx.strokeStyle = '#cbd5e0'; // gray-300",
+    "            ctx.lineWidth = 1;",
+    "            ctx.moveTo(padding, padding);",
+    "            ctx.lineTo(padding, height - padding);",
+    "            ctx.stroke();",
+    "",
+    "            ctx.fillStyle = '#4a5568'; // gray-700",
+    "            ctx.font = '12px Inter, sans-serif';",
+    "            ctx.textAlign = 'right';",
+    "            const numYLabels = 5;",
+    "            for (let i = 0; i <= numYLabels; i++) {",
+    "                const y = padding + (height - 2 * padding) * (1 - i / numYLabels);",
+    "                const labelValue = minSpeed + (yAxisRange * i / numYLabels);",
+    "                // Display with one decimal place for clarity",
+    "                ctx.fillText(labelValue.toFixed(1) + ' mph', padding - 5, y + 4);",
+    "                // Draw horizontal grid lines",
+    "                ctx.beginPath();",
+    "                ctx.strokeStyle = '#e2e8f0'; // gray-200",
+    "                ctx.moveTo(padding, y);",
+    "                ctx.lineTo(width - padding, y);",
+    "                ctx.stroke();",
+    "            }",
+    "            ctx.textAlign = 'center';",
+    "            ctx.fillText('Wind Speed', padding / 2, height / 2, padding - 10); // Y-axis title",
+    "",
+    "            // Draw X-axis and labels (simplified for time, just showing general flow)",
+    "            ctx.beginPath();",
+    "            ctx.strokeStyle = '#cbd5e0';",
+    "            ctx.moveTo(padding, height - padding);",
+    "            ctx.lineTo(width - padding, height - padding);",
+    "            ctx.stroke();",
+    "",
+    "            ctx.textAlign = 'center';",
+    "            ctx.fillText('Time (Last Hour)', width / 2, height - padding + 25); // X-axis title",
+    "",
+    "            // Draw the data line",
+    "            ctx.beginPath();",
+    "            ctx.strokeStyle = '#3b82f6'; // blue-500",
+    "            ctx.lineWidth = 2;",
+    "",
+    "            const dataStep = (width - 2 * padding) / (maxDataPoints - 1);",
+    "",
+    "            for (let i = 0; i < historicalData.length; i++) {",
+    "                const x = padding + (width - 2 * padding) * (i / (maxDataPoints - 1));",
+    "                const y = height - padding - ((historicalData[i] - minSpeed) / yAxisRange) * (height - 2 * padding);",
+    "",
+    "                if (i === 0) {",
+    "                    ctx.moveTo(x, y);",
+    "                } else {",
+    "                    ctx.lineTo(x, y);",
+    "                }",
+    "            }",
+    "            ctx.stroke();",
+    "",
+    "            // Draw data points (optional, but can be nice)",
+    "            ctx.fillStyle = '#3b82f6';",
+    "            for (let i = 0; i < historicalData.length; i++) {",
+    "                const x = padding + (width - 2 * padding) * (i / (maxDataPoints - 1));",
+    "                const y = height - padding - ((historicalData[i] - minSpeed) / yAxisRange) * (height - 2 * padding);",
+    "                ctx.beginPath();",
+    "                ctx.arc(x, y, 3, 0, Math.PI * 2);",
+    "                ctx.fill();",
+    "            }",
+    "        }",
+    "",
+    "        // Function to fetch and update wind speed and historical data",
+    "        async function fetchData() {",
+    "            try {",
+    "                const response = await fetch('/data');",
+    "                if (!response.ok) {",
+    "                    const errorText = await response.text();",
+    "                    throw new Error(`HTTP error! status: ${response.status}, body: ${errorText}`);",
+    "                }",
+    "                const data = await response.json();;",
+    "                // console.log('Data received from server:', data); // Log received data",
+    "",
+    "                document.getElementById('windSpeedDisplay1').textContent = data.wind_speed_mph_1.toFixed(2);",
+    "                document.getElementById('windSpeedDisplay2').textContent = data.wind_speed_mph_2.toFixed(2);",
+    "                document.getElementById('windSpeedDisplayAvg').textContent = data.wind_speed_mph_avg.toFixed(2);",
+    "",
+    "                // Update alarm status",
+    "                if (data.alarm_active) {",
+    "                    alarmStatusDisplay.textContent = `Alarm: ACTIVE (>${data.alarm_threshold_mph.toFixed(1)} mph)`;",
+    "                    alarmStatusDisplay.classList.remove('alarm-inactive');",
+    "                    alarmStatusDisplay.classList.add('alarm-active', 'alarm-active-pulse');",
+    "                    alarmCard.classList.add('alarm-active-pulse'); // Add pulse to the entire card",
+    "                } else {",
+    "                    alarmStatusDisplay.textContent = `Alarm: Inactive (<${data.alarm_threshold_mph.toFixed(1)} mph)`;",
+    "                    alarmStatusDisplay.classList.remove('alarm-active', 'alarm-active-pulse');",
+    "                    alarmStatusDisplay.classList.add('alarm-inactive');",
+    "                    alarmCard.classList.remove('alarm-active-pulse'); // Remove pulse from the entire card",
+    "                }",
+    "",
+    "                // Update gust count",
+    "                gustCountDisplay.textContent = data.gust_count;",
+    "                gustCountLargeDisplay.textContent = data.gust_count;",
+    "                gustPeriodDisplay.textContent = data.gust_period_minutes;",
+    "",
+    "                // Update last updated timestamp",
+    "                const now = new Date();",
+    "                document.getElementById('lastUpdated').textContent = `Last updated: ${now.toLocaleTimeString()}`;",
+    "",
+    "                // Handle email alert sent modal",
+    "                if (data.email_alert_sent_this_cycle) {",
+    "                    emailSentModal.classList.add('show');",
+    "                    // Automatically hide after 4 seconds",
+    "                    setTimeout(() => {",
+    "                        emailSentModal.classList.remove('show');",
+    "                    }, 4000);",
+    "                }",
+    "",
+    "                // Handle persistent email alert visual pulse on main card",
+    "                if (data.email_alert_visual_active) {",
+    "                    mainCard.classList.add('email-alert-pulse');",
+    "                } else {",
+    "                    mainCard.classList.remove('email-alert-pulse');",
+    "                }",
+    "",
+    "                // Update error indicators",
+    "                updateErrorIndicator(errorIndicatorS1Avg, data.error_s1_avg);",
+    "                updateErrorIndicator(errorIndicatorS2Avg, data.error_s2_avg);",
+    "                updateErrorIndicator(errorIndicatorS1S2, data.error_s1_s2);",
+    "",
+    "            } catch (error) {",
+    "                console.error('Error fetching data:', error);",
+    "                document.getElementById('windSpeedDisplayAvg').textContent = 'Error!';",
+    "                document.getElementById('lastUpdated').textContent = `Last updated: Error (${new Date().toLocaleTimeString()})`;",
+    "                showAlert('Data Fetch Error', `Failed to load wind data: ${error.message}. Check browser console for details.`, true);",
+    "            }",
+    "        }",
+    "",
+    "        async function fetchHistoricalData() {",
+    "            try {",
+    "                const response = await fetch('/historical_data');",
+    "                if (!response.ok) {",
+    "                    const errorText = await response.text();",
+    "                    throw new Error(`HTTP error! status: ${response.status}, body: ${errorText}`);",
+    "                }",
+    "                historicalData = await response.json();",
+    "                // console.log('Historical data received:', historicalData);",
+    "                if (showGraph) { // Only redraw if graph is currently visible",
+    "                    drawGraph();",
+    "                }",
+    "            } catch (error) {",
+    "                console.error('Error fetching historical data:', error);",
+    "                showAlert('Graph Data Error', `Failed to load graph data: ${error.message}.`, true);",
+    "            }",
+    "        }",
+    "",
+    "        // Initial fetch and then set interval for current data",
+    "        fetchData(); // Call once immediately",
+    "        setInterval(fetchData, {{ WEB_UPDATE_INTERVAL_MS }});",
+    "",
+    "        // Initial fetch and then set interval for historical data",
+    "        fetchHistoricalData();",
+    "        setInterval(fetchHistoricalData, {{ MEASUREMENT_INTERVAL * 1000 }}); // Update graph data at the same rate as measurements",
+    "",
+    "        // --- Event Listeners ---",
+    "        editTitleButton.addEventListener('click', () => {",
+    "            if (!titleEditMode) {",
+    "                const currentTitle = dashboardTitleDisplay.textContent.trim();",
+    "                const inputField = document.createElement('input');",
+    "                inputField.type = 'text';",
+    "                inputField.value = currentTitle;",
+    "                inputField.className = 'text-3xl font-extrabold text-gray-800 flex-grow text-center bg-gray-100 p-2 rounded-md border border-gray-300 focus:outline-none focus:ring-2 focus:ring-blue-500';",
+    "                inputField.id = 'dashboardTitleInput';",
+    "",
+    "                dashboardTitleDisplay.replaceWith(inputField);",
+    "                editTitleButton.textContent = 'Save Title';",
+    "                titleEditMode = true;",
+    "                inputField.focus();",
+    "                inputField.select();",
+    "            } else {",
+    "                const inputField = document.getElementById('dashboardTitleInput');",
+    "                const newTitle = inputField.value.trim();",
+    "                if (newTitle) {",
+    "                    fetch('/api/dashboard_settings', {",
+    "                        method: 'POST',",
+    "                        headers: {",
+    "                            'Content-Type': 'application/json'",
+    "                        },",
+    "                        body: JSON.stringify({ dashboard_title: newTitle })",
+    "                    })",
+    "                    .then(response => response.json())",
+    "                    .then(data => {",
+    "                        if (data.success) {",
+    "                            const newDisplay = document.createElement('h1');",
+    "                            newDisplay.id = 'dashboardTitleDisplay';",
+    "                            newDisplay.className = 'text-3xl font-extrabold text-gray-800 flex-grow text-center';",
+    "                            newDisplay.textContent = newTitle;",
+    "                            inputField.replaceWith(newDisplay);",
+    "                            editTitleButton.textContent = 'Edit Title';",
+    "                            titleEditMode = false;",
+    "                            showAlert('Success', 'Dashboard title updated!', false);",
+    "                        } else {",
+    "                            showAlert('Update Failed', data.message || 'Failed to update title.');",
+    "                            const originalDisplay = document.createElement('h1');",
+    "                            originalDisplay.id = 'dashboardTitleDisplay';",
+    "                            originalDisplay.className = 'text-3xl font-extrabold text-gray-800 flex-grow text-center';",
+    "                            originalDisplay.textContent = dashboardTitleDisplay.textContent; ",
+    "                            inputField.replaceWith(originalDisplay);",
+    "                            editTitleButton.textContent = 'Edit Title';",
+    "                            titleEditMode = false;",
+    "                        }",
+    "                    })",
+    "                    .catch(error => {",
+    "                        console.error('Error updating title:', error);",
+    "                        showAlert('Connection Error', 'Failed to connect to server to update title.');",
+    "                        const originalDisplay = document.createElement('h1');",
+    "                        originalDisplay.id = 'dashboardTitleDisplay';",
+    "                        originalDisplay.className = 'text-3xl font-extrabold text-gray-800 flex-grow text-center';",
+    "                        originalDisplay.textContent = dashboardTitleDisplay.textContent; ",
+    "                        inputField.replaceWith(originalDisplay);",
+    "                        editTitleButton.textContent = 'Edit Title';",
+    "                        titleEditMode = false;",
+    "                    });",
+    "                } else {",
+    "                    showAlert('Input Error', 'Dashboard title cannot be empty.');",
+    "                }",
+    "            }",
+    "        });",
+    "",
+    "        setAlarmButton.addEventListener('click', () => {",
+    "            const newThreshold = parseFloat(alarmThresholdInput.value);",
+    "            if (isNaN(newThreshold) || newThreshold < 0) {",
+    "                showAlert('Input Error', 'Please enter a valid positive number for the alarm threshold.');",
+    "                return;",
+    "            }",
+    "            fetch('/set_alarm_threshold', {",
+    "                method: 'POST',",
+    "                headers: {",
+    "                    'Content-Type': 'application/json'",
+    "                },",
+    "                body: JSON.stringify({ threshold: newThreshold })",
+    "            })",
+    "            .then(response => response.json())",
+    "            .then(data => {",
+    "                if (data.success) {",
+    "                    showAlert('Success', 'Alarm threshold updated successfully!', false);",
+    "                } else {",
+    "                    showAlert('Update Failed', data.message || 'Failed to update alarm threshold.');",
+    "                }",
+    "            })",
+    "            .catch(error => {",
+    "                console.error('Error setting alarm threshold:', error);",
+    "                showAlert('Connection Error', 'Failed to connect to server to set alarm threshold.');",
+    "            });",
+    "        });",
+    "",
+    "        setGustButton.addEventListener('click', () => {",
+    "            const newGustThreshold = parseFloat(gustThresholdInput.value);",
+    "            const newGustPeriod = parseInt(gustPeriodInput.value);",
+    "",
+    "            if (isNaN(newGustThreshold) || newGustThreshold < 0) {",
+    "                showAlert('Input Error', 'Please enter a valid positive number for the gust threshold.');",
+    "                return;",
+    "            }",
+    "            if (isNaN(newGustPeriod) || newGustPeriod < 1 || newGustPeriod > 60) {",
+    "                showAlert('Input Error', 'Please enter a valid period (1-60 minutes) for gust detection.');",
+    "                return;",
+    "            }",
+    "",
+    "            fetch('/set_gust_settings', {",
+    "                method: 'POST',",
+    "                headers: {",
+    "                    'Content-Type': 'application/json'",
+    "                },",
+    "                body: JSON.stringify({ threshold: newGustThreshold, period: newGustPeriod })",
+    "            })",
+    "            .then(response => response.json())",
+    "            .then(data => {",
+    "                if (data.success) {",
+    "                    showAlert('Success', 'Gust settings updated successfully!', false);",
+    "                } else {",
+    "                    showAlert('Update Failed', data.message || 'Failed to update gust settings.');",
+    "                }",
+    "            })",
+    "            .catch(error => {",
+    "                console.error('Error setting gust settings:', error);",
+    "                showAlert('Connection Error', 'Failed to connect to server to set gust settings.');",
+    "            });",
+    "        });",
+    "",
+    "        resetGustsButton.addEventListener('click', async () => {",
+    "            const confirmed = await showConfirm('Confirm Reset', 'Are you sure you want to reset the gust count?');",
+    "            if (!confirmed) {",
+    "                return;",
+    "            }",
+    "            fetch('/reset_gust_count', {",
+    "                method: 'POST'",
+    "            })",
+    "            .then(response => response.json())",
+    "            .then(data => {",
+    "                if (data.success) {",
+    "                    showAlert('Success', 'Gust count reset!', false);",
+    "                } else {",
+    "                    showAlert('Reset Failed', data.message || 'Failed to reset gust count.');",
+    "                }",
+    "            })",
+    "            .catch(error => {",
+    "                console.error('Error resetting gust count:', error);",
+    "                showAlert('Connection Error', 'Failed to connect to server to reset gust count.');",
+    "            });",
+    "        });",
+    "",
+    "        closeModalButton.addEventListener('click', () => {",
+    "            emailSentModal.classList.remove('show');",
+    "        });",
+    "",
+    "        closeGenericAlertModalButton.addEventListener('click', () => {",
+    "            genericAlertModal.classList.remove('show');",
+    "        });",
+    "        confirmYesButton.addEventListener('click', () => {",
+    "            genericConfirmModal.classList.remove('show');",
+    "            if (confirmResolve) {",
+    "                confirmResolve(true);",
+    "            }",
+    "        });",
+    "        confirmNoButton.addEventListener('click', () => {",
+    "            genericConfirmModal.classList.remove('show');",
+    "            if (confirmResolve) {",
+    "                confirmResolve(false);",
+    "            }",
+    "        });",
+    "",
+    "        // Toggle button logic",
+    "        toggleViewButton.addEventListener('click', () => {",
+    "            showGraph = !showGraph;",
+    "            if (showGraph) {",
+    "                settingsPanel.classList.add('hidden');",
+    "                graphPanel.classList.remove('hidden');",
+    "                toggleViewButton.textContent = 'Show Settings';",
+    "                drawGraph(); // Redraw graph when it becomes visible",
+    "            } else {",
+    "                settingsPanel.classList.remove('hidden');",
+    "                graphPanel.classList.add('hidden');",
+    "                toggleViewButton.textContent = 'Show Graph';",
+    "            }",
+    "        });",
+    "",
+    "        // Handle window resize for graph responsiveness",
+    "        window.addEventListener('resize', () => {",
+    "            if (showGraph) {",
+    "                drawGraph();",
+    "            }",
+    "        });",
+    "    </script>",
+    "</body>",
+    "</html>"
+]
+HTML_TEMPLATE = "\n".join(HTML_TEMPLATE_LINES)
+
+# HTML template for the email settings page (modals copied for consistency)
+EMAIL_SETTINGS_TEMPLATE_LINES = [
+    "<!DOCTYPE html>",
+    "<html lang='en'>",
+    "<head>",
+    "    <meta charset='UTF-8'>",
+    "    <meta name='viewport' content='width=device-width, initial-scale=1.0'>",
+    "    <title>Email Settings - Anemometer Dashboard</title>",
+    "    <!-- Tailwind CSS CDN -->",
+    "    <script src='https://cdn.tailwindcss.com'></script>",
+    "    <style>",
+    "        body {",
+    "            font-family: 'Inter', sans-serif;",
+    "            background-color: #f0f4f8; /* Light blue-gray background */",
+    "            display: flex;",
+    "            justify-content: center;",
+    "            align-items: flex-start; /* Align to top */",
+    "            min-height: 100vh;",
+    "            padding: 2rem;",
+    "        }",
+    "        .settings-container {",
+    "            background-color: #ffffff;",
+    "            border-radius: 1.5rem;",
+    "            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);",
+    "            padding: 2.5rem;",
+    "            max-width: 800px;",
+    "            width: 100%;",
+    "            display: flex;",
+    "            flex-direction: column;",
+    "            gap: 1.5rem;",
+    "        }",
+    "        .card {",
+    "            background-color: #ffffff;",
+    "            border-radius: 1rem;",
+    "            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);",
+    "            padding: 1.5rem;",
+    "            text-align: center;",
+    "        }",
+    "        .card-header {",
+    "            font-size: 1.5rem;",
+    "            font-weight: 700;",
+    "            color: #4a5568;",
+    "            margin-bottom: 1rem;",
+    "        }",
+    "        .input-group {",
+    "            display: flex;",
+    "            align-items: center;",
+    "            gap: 1rem;",
+    "            margin-bottom: 1rem;",
+    "            flex-wrap: wrap;",
+    "            justify-content: center;",
+    "        }",
+    "        .input-group label {",
+    "            white-space: nowrap;",
+    "            font-weight: 500;",
+    "            color: #4a5568;",
+    "        }",
+    "        .input-group input[type='email'], .input-group input[type='number'] {",
+    "            flex-grow: 1;",
+    "            padding: 0.75rem;",
+    "            border: 1px solid #cbd5e0;",
+    "            border-radius: 0.5rem;",
+    "            text-align: center;",
+    "            min-width: 150px;",
+    "        }",
+    "        .button-primary {",
+    "            background-color: #3b82f6; /* blue-500 */",
+    "            color: white;",
+    "            font-weight: bold;",
+    "            padding: 0.75rem 1.5rem;",
+    "            border-radius: 0.5rem;",
+    "            transition: background-color 0.3s ease, transform 0.2s ease;",
+    "            cursor: pointer;",
+    "        }",
+    "        .button-primary:hover {",
+    "            background-color: #2563eb; /* blue-600 */",
+    "            transform: scale(1.02);",
+    "        }",
+    "        .button-danger {",
+    "            background-color: #ef4444; /* red-500 */",
+    "            color: white;",
+    "            font-weight: bold;",
+    "            padding: 0.5rem 1rem;",
+    "            border-radius: 0.5rem;",
+    "            transition: background-color 0.3s ease;",
+    "            cursor: pointer;",
+    "        }",
+    "        .button-danger:hover {",
+    "            background-color: #dc2626; /* red-600 */",
+    "        }",
+    "        .email-list-item {",
+    "            display: flex;",
+    "            justify-content: space-between;",
+    "            align-items: center;",
+    "            padding: 0.75rem 1rem;",
+    "            background-color: #edf2f7; /* gray-200 */",
+    "            border-radius: 0.5rem;",
+    "            margin-bottom: 0.5rem;",
+    "            font-size: 0.9rem;",
+    "            color: #2d3748; /* gray-800 */",
+    "        }",
+    "        /* Toggle Switch Styles (copied from main dashboard) */",
+    "        .sr-only {",
+    "            position: absolute;",
+    "            width: 1px;",
+    "            height: 1px;",
+    "            padding: 0;",
+    "            margin: -1px;",
+    "            overflow: hidden;",
+    "            clip: rect(0, 0, 0, 0);",
+    "            white-space: nowrap;",
+    "            border-width: 0;",
+    "        }",
+    "        .dot {",
+    "            transition: transform 0.2s ease-in-out, background-color 0.2s ease-in-out;",
+    "        }",
+    "        input:checked + .block {",
+    "            background-color: #3b82f6; /* blue-500 */",
+    "        }",
+    "        input:checked + .block + .dot {",
+    "            transform: translateX(100%);",
+    "            background-color: #ffffff;",
+    "        }",
+    "        /* Modal/Dialog Styles (copied for consistency) */",
+    "        .modal-overlay {",
+    "            position: fixed;",
+    "            top: 0; left: 0; right: 0; bottom: 0;",
+    "            background-color: rgba(0, 0, 0, 0.75);",
+    "            display: flex;",
+    "            justify-content: center;",
+    "            align-items: center;",
+    "            z-index: 1000;",
+    "            opacity: 0;",
+    "            visibility: hidden;",
+    "            transition: opacity 0.3s ease, visibility 0.3s ease;",
+    "        }",
+    "        .modal-overlay.show {",
+    "            opacity: 1;",
+    "            visibility: visible;",
+    "        }",
+    "        .modal-content {",
+    "            background-color: #ffffff;",
+    "            padding: 2rem;",
+    "            border-radius: 1rem;",
+    "            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);",
+    "            text-align: center;",
+    "            max-width: 400px;",
+    "            width: 90%;",
+    "            transform: translateY(-20px);",
+    "            transition: transform 0.3s ease;",
+    "        }",
+    "        .modal-overlay.show .modal-content {",
+    "            transform: translateY(0);",
+    "        }",
+    "        .modal-close-button {",
+    "            background-color: #60a5fa; /* blue-400 */",
+    "            color: white;",
+    "            padding: 0.5rem 1rem;",
+    "            border-radius: 0.5rem;",
+    "            margin-top: 1rem;",
+    "            cursor: pointer;",
+    "            transition: background-color 0.2s;",
+    "        }",
+    "        .modal-close-button:hover {",
+    "            background-color: #3b82f6; /* blue-500 */",
+    "        }",
+    "    </style>",
+    "</head>",
+    "<body class='selection:bg-blue-200'>",
+    "    <div class='settings-container'>",
+    "        <div class='flex justify-between items-center mb-4'>",
+    "            <h1 class='text-3xl font-extrabold text-gray-800'>Email Alert Settings</h1>",
+    "            <a href='/' class='button-primary'>Back to Dashboard</a>",
+    "        </div>",
+    "",
+    "        <!-- Email Alerts Toggle - MOVED HERE -->",
+    "        <div class='card'>",
+    "            <h2 class='card-header'>Email Alerts On/Off</h2>",
+    "            <div class='flex justify-center items-center p-4 bg-gray-100 rounded-lg shadow-inner mb-4'>",
+    "                <label for='emailAlertsToggle' class='flex items-center cursor-pointer'>",
+    "                    <div class='relative'>",
+    "                        <input type='checkbox' id='emailAlertsToggle' class='sr-only' {{ 'checked' if email_alerts_enabled else '' }}>",
+    "                        <div class='block w-14 h-8 rounded-full {{ 'bg-blue-400' if email_alerts_enabled else 'bg-gray-600' }}'></div>",
+    "                        <div class='dot absolute left-1 top-1 bg-white w-6 h-6 rounded-full transition {{ 'translate-x-full bg-blue-500' if email_alerts_enabled else '' }}'></div>",
+    "                    </div>",
+    "                    <div class='ml-3 text-gray-700 font-medium' id='emailToggleStatus'>Email Alerts: {{ 'On' if email_alerts_enabled else 'Off' }}</div>",
+    "                </label>",
+    "            </div>",
+    "        </div>",
+    "",
+    "        <!-- Gust Alert Threshold for Email -->",
+    "        <div class='card'>",
+    "            <h2 class='card-header'>Gust Alert Trigger</h2>",
+    "            <div class='input-group'>",
+    "                <label for='emailGustThresholdCount'>Send alert after (gusts detected):</label>",
+    "                <input type='number' id='emailGustThresholdCount' value='{{ gust_alert_email_threshold_count }}' min='1' step='1'>",
+    "                <button id='setGustAlertThresholdButton' class='button-primary'>Set Threshold</button>",
+    "            </div>",
+    "            <p class='text-sm text-gray-500 mt-2'>This is the number of gusts (exceeding the main gust threshold) that will trigger an email alert.</p>",
+    "        </div>",
+    "",
+    "        <!-- Add Email Address -->",
+    "        <div class='card'>",
+    "            <h2 class='card-header'>Add Recipient Email Address</h2>",
+    "            <div class='input-group'>",
+    "                <label for='newEmailAddress'>Email:</label>",
+    "                <input type='email' id='newEmailAddress' placeholder='recipient@example.com'>",
+    "                <button id='addEmailButton' class='button-primary'>Add Email</button>",
+    "            </div>",
+    "        </div>",
+    "",
+    "        <!-- Current Email Addresses -->",
+    "        <div class='card'>",
+    "            <h2 class='card-header'>Current Recipient Emails</h2>",
+    "            <div id='emailList' class='mt-4 text-left'>",
+    "                <!-- Email addresses will be loaded here by JavaScript -->",
+    "                <p class='text-gray-500'>No emails added yet.</p>",
+    "            </div>",
+    "        </div>",
+    "    </div>",
+    "",
+    "    <!-- Email Sent Confirmation Modal -->",
+    "    <div id='emailSentModal' class='modal-overlay'>",
+    "        <div class='modal-content'>",
+    "            <h3 class='text-2xl font-bold text-green-600 mb-4'>Email Alert Sent!</h3>",
+    "            <p class='text-gray-700'>A gust alert email has been successfully sent to the configured recipients.</p>",
+    "            <button id='closeModalButton' class='modal-close-button'>Close</button>",
+    "        </div>",
+    "    </div>",
+    "",
+    "    <!-- Generic Alert Modal -->",
+    "    <div id='genericAlertModal' class='modal-overlay'>",
+    "        <div class='modal-content'>",
+    "            <h3 id='genericAlertTitle' class='text-2xl font-bold text-red-600 mb-4'>Error</h3>",
+    "            <p id='genericAlertMessage' class='text-gray-700'></p>",
+    "            <button id='closeGenericAlertModalButton' class='modal-close-button'>Close</button>",
+    "        </div>",
+    "    </div>",
+    "",
+    "    <!-- Generic Confirm Modal -->",
+    "    <div id='genericConfirmModal' class='modal-overlay'>",
+    "        <div class='modal-content'>",
+    "            <h3 id='genericConfirmTitle' class='text-2xl font-bold text-blue-600 mb-4'>Confirm Action</h3>",
+    "            <p id='genericConfirmMessage' class='text-gray-700'></p>",
+    "            <div class='flex justify-center space-x-4 mt-4'>",
+    "                <button id='confirmYesButton' class='bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-md transition duration-300 transform hover:scale-105'>Yes</button>",
+    "                <button id='confirmNoButton' class='bg-red-500 hover:bg-red-600 text-white font-bold py-2 px-4 rounded-md transition duration-300 transform hover:scale-105'>No</button>",
+    "            </div>",
+    "        </div>",
+    "    </div>",
+    "",
+    "    <script>",
+    "        const emailGustThresholdCountInput = document.getElementById('emailGustThresholdCount');",
+    "        const setGustAlertThresholdButton = document.getElementById('setGustAlertThresholdButton');",
+    "        const newEmailAddressInput = document.getElementById('newEmailAddress');",
+    "        const addEmailButton = document.getElementById('addEmailButton');",
+    "        const emailListDiv = document.getElementById('emailList');",
+    "",
+    "        // Email toggle elements on this page",
+    "        const emailAlertsToggle = document.getElementById('emailAlertsToggle');",
+    "        const emailToggleStatus = document.getElementById('emailToggleStatus');",
+    "",
+    "        // Generic Alert Modal elements",
+    "        const genericAlertModal = document.getElementById('genericAlertModal');",
+    "        const genericAlertTitle = document.getElementById('genericAlertTitle');",
+    "        const genericAlertMessage = document.getElementById('genericAlertMessage');",
+    "        const closeGenericAlertModalButton = document.getElementById('closeGenericAlertModalButton');",
+    "",
+    "        // Generic Confirm Modal elements",
+    "        const genericConfirmModal = document.getElementById('genericConfirmModal');",
+    "        const genericConfirmTitle = document.getElementById('genericConfirmTitle');",
+    "        const genericConfirmMessage = document.getElementById('genericConfirmMessage');",
+    "        const confirmYesButton = document.getElementById('confirmYesButton');",
+    "        const confirmNoButton = document.getElementById('confirmNoButton');",
+    "        let confirmResolve;",
+    "",
+    "        // Function to show custom alert modal",
+    "        function showAlert(title, message, isError = true) {",
+    "            genericAlertTitle.textContent = title;",
+    "            genericAlertMessage.textContent = message;",
+    "            if (isError) {",
+    "                genericAlertTitle.classList.remove('text-green-600');",
+    "                genericAlertTitle.classList.add('text-red-600');",
+    "            } else {",
+    "                genericAlertTitle.classList.remove('text-red-600');",
+    "                genericAlertTitle.classList.add('text-green-600');",
+    "            }",
+    "            genericAlertModal.classList.add('show');",
+    "            // Automatically hide after 4 seconds",
+    "            setTimeout(() => {",
+    "                genericAlertModal.classList.remove('show');",
+    "            }, 4000);",
+    "        }",
+    "",
+    "        // Function to show custom confirm modal",
+    "        function showConfirm(title, message) {",
+    "            genericConfirmTitle.textContent = title;",
+    "            genericConfirmMessage.textContent = message;",
+    "            genericConfirmModal.classList.add('show');",
+    "",
+    "            return new Promise(resolve => {",
+    "                confirmResolve = resolve;",
+    "            });",
+    "        }",
+    "",
+    "        // Function to update the UI of the email alerts toggle button",
+    "        function updateEmailToggleUI(isEnabled) {",
+    "            const dot = emailAlertsToggle.nextElementSibling.nextElementSibling;",
+    "            const block = emailAlertsToggle.nextElementSibling;",
+    "            if (isEnabled) {",
+    "                dot.classList.add('translate-x-full');",
+    "                block.classList.remove('bg-gray-600');",
+    "                block.classList.add('bg-blue-400');",
+    "                emailToggleStatus.textContent = 'Email Alerts: On';",
+    "            } else {",
+    "                dot.classList.remove('translate-x-full');",
+    "                block.classList.remove('bg-blue-400');",
+    "                block.classList.add('bg-gray-600');",
+    "                emailToggleStatus.textContent = 'Email Alerts: Off';",
+    "            }",
+    "        }",
+    "",
+    "        // Function to fetch and display current email addresses and alert threshold",
+    "        async function fetchEmailSettings() {",
+    "            try {",
+    "                const emailResponse = await fetch('/api/email_addresses');",
+    "                if (!emailResponse.ok) {",
+    "                    const errorText = await emailResponse.text();",
+    "                    throw new Error(`HTTP error! status: ${emailResponse.status}, body: ${errorText}`);",
+    "                }",
+    "                const emailData = await emailResponse.json();",
+    "",
+    "                const appSettingsResponse = await fetch('/api/dashboard_settings');",
+    "                if (!appSettingsResponse.ok) {",
+    "                    const errorText = await appSettingsResponse.text();",
+    "                    throw new Error(`HTTP error! status: ${appSettingsResponse.status}, body: ${errorText}`);",
+    "                }",
+    "                const appSettings = await appSettingsResponse.json();",
+    "",
+    "                emailGustThresholdCountInput.value = appSettings.gust_alert_email_threshold_count;",
+    "                emailAlertsToggle.checked = appSettings.email_alerts_enabled;",
+    "                updateEmailToggleUI(appSettings.email_alerts_enabled);",
+    "",
+    "                emailListDiv.innerHTML = ''; // Clear existing list",
+    "                if (emailData.email_addresses.length === 0) {",
+    "                    emailListDiv.innerHTML = '<p class=\"text-gray-500\">No emails added yet.</p>';",
+    "                } else {",
+    "                    emailData.email_addresses.forEach(email => {",
+    "                        const div = document.createElement('div');",
+    "                        div.className = 'email-list-item';",
+    "                        div.innerHTML = `",
+    "                            <span>${email}</span>",
+    "                            <button data-email='${email}' class='button-danger delete-email-button'>Delete</button>",
+    "                        `;",
+    "                        emailListDiv.appendChild(div);",
+    "                    });",
+    "                    document.querySelectorAll('.delete-email-button').forEach(button => {",
+    "                        button.addEventListener('click', deleteEmailAddress);",
+    "                    });",
+    "                }",
+    "            } catch (error) {",
+    "                console.error('Error fetching email settings:', error);",
+    "                emailListDiv.innerHTML = `<p class=\"text-red-500\">Error loading emails: ${error.message || error}. Check browser console for details.</p>`;",
+    "                showAlert('Data Load Error', `Failed to load email settings: ${error.message || error}. Check console.`, true);",
+    "            }",
+    "        }",
+    "",
+    "        // Function to set the gust alert threshold for emails",
+    "        async function setGustAlertThreshold() {",
+    "            const newThreshold = parseInt(emailGustThresholdCountInput.value);",
+    "            if (isNaN(newThreshold) || newThreshold < 1) {",
+    "                showAlert('Input Error', 'Please enter a valid positive number for the alert threshold.');",
+    "                return;",
+    "            }",
+    "            try {",
+    "                const response = await fetch('/api/dashboard_settings', {",
+    "                    method: 'POST',",
+    "                    headers: { 'Content-Type': 'application/json' },",
+    "                    body: JSON.stringify({ gust_alert_email_threshold_count: newThreshold })",
+    "                });",
+    "                const result = await response.json();",
+    "                if (result.success) {",
+    "                    showAlert('Success', 'Gust alert threshold updated successfully!', false);",
+    "                    fetchEmailSettings(); // Refresh settings",
+    "                } else {",
+    "                    showAlert('Update Failed', 'Failed to update threshold: ' + result.message);",
+    "                }",
+    "            } catch (error) {",
+    "                console.error('Error setting gust alert threshold:', error);",
+    "                showAlert('Connection Error', 'Error connecting to server.');",
+    "            }",
+    "        }",
+    "",
+    "        // Function to add a new email address",
+    "        async function addEmailAddress() {",
+    "            const email = newEmailAddressInput.value.trim();",
+    "            if (!email || !email.includes('@')) {",
+    "                showAlert('Input Error', 'Please enter a valid email address.');",
+    "                return;",
+    "            }",
+    "            try {",
+    "                const response = await fetch('/api/email_addresses', {",
+    "                    method: 'POST',",
+    "                    headers: { 'Content-Type': 'application/json' },",
+    "                    body: JSON.stringify({ email: email })",
+    "                });",
+    "                const result = await response.json();",
+    "                if (result.success) {",
+    "                    newEmailAddressInput.value = ''; // Clear input",
+    "                    fetchEmailSettings(); // Refresh list",
+    "                    showAlert('Success', 'Email added successfully!', false);",
+    "                } else {",
+    "                    showAlert('Add Failed', 'Failed to add email: ' + result.message);",
+    "                }",
+    "            } catch (error) {",
+    "                console.error('Error adding email:', error);",
+    "                showAlert('Connection Error', 'Error connecting to server.');",
+    "            }",
+    "        }",
+    "",
+    "        // Function to delete an email address",
+    "        async function deleteEmailAddress(event) {",
+    "            const emailToDelete = event.target.dataset.email;",
+    "            const confirmed = await showConfirm('Confirm Deletion', `Are you sure you want to delete ${emailToDelete}?`);",
+    "            if (!confirmed) {",
+    "                return;",
+    "            }",
+    "            try {",
+    "                const response = await fetch('/api/email_addresses', {",
+    "                    method: 'POST',",
+    "                    headers: { 'Content-Type': 'application/json' },",
+    "                    body: JSON.stringify({ email: emailToDelete, _method: 'DELETE' }) // Simulate DELETE with POST",
+    "                });",
+    "                const result = await response.json();",
+    "                if (result.success) {",
+    "                    fetchEmailSettings(); // Refresh list",
+    "                    showAlert('Success', 'Email deleted successfully!', false);",
+    "                } else {",
+    "                    showAlert('Delete Failed', 'Failed to delete email: ' + result.message);",
+    "                }",
+    "            } catch (error) {",
+    "                console.error('Error deleting email:', error);",
+    "                showAlert('Connection Error', 'Error connecting to server.');",
+    "            }",
+    "        }",
+    "",
+    "        // Function to toggle email alerts",
+    "        async function toggleEmailAlerts() {",
+    "            const isEnabled = emailAlertsToggle.checked;",
+    "            try {",
+    "                const response = await fetch('/api/dashboard_settings', {",
+    "                    method: 'POST',",
+    "                    headers: { 'Content-Type': 'application/json' },",
+    "                    body: JSON.stringify({ email_alerts_enabled: isEnabled })",
+    "                });",
+    "                const result = await response.json();",
+    "                if (result.success) {",
+    "                    console.log('Email alerts toggled to:', isEnabled);",
+    "                    updateEmailToggleUI(isEnabled);",
+    "                    showAlert('Success', `Email alerts turned ${isEnabled ? 'On' : 'Off'}`, false);",
+    "                } else {",
+    "                    console.error('Failed to toggle email alerts:', result.message);",
+    "                    showAlert('Toggle Failed', 'Failed to toggle email alerts: ' + result.message);",
+    "                    emailAlertsToggle.checked = !isEnabled; // Revert toggle on failure",
+    "                    updateEmailToggleUI(!isEnabled);",
+    "                }",
+    "            } catch (error) {",
+    "                console.error('Error connecting to server to toggle email alerts:', error);",
+    "                showAlert('Connection Error', 'Error connecting to server to toggle email alerts.');",
+    "                emailAlertsToggle.checked = !isEnabled; // Revert toggle on failure",
+    "                updateEmailToggleUI(!isEnabled);",
+    "            }",
+    "        }",
+    "",
+    "        // Event listeners for the settings page",
+    "        setGustAlertThresholdButton.addEventListener('click', setGustAlertThreshold);",
+    "        addEmailButton.addEventListener('click', addEmailAddress);",
+    "        emailAlertsToggle.addEventListener('change', toggleEmailAlerts);",
+    "        closeGenericAlertModalButton.addEventListener('click', () => {",
+    "            genericAlertModal.classList.remove('show');",
+    "        });",
+    "        confirmYesButton.addEventListener('click', () => {",
+    "            genericConfirmModal.classList.remove('show');",
+    "            if (confirmResolve) {",
+    "                confirmResolve(true);",
+    "            }",
+    "        });",
+    "        confirmNoButton.addEventListener('click', () => {",
+    "            genericConfirmModal.classList.remove('show');",
+    "            if (confirmResolve) {",
+    "                confirmResolve(false);",
+    "            }",
+    "        });",
+    "",
+    "        // Initial fetch for email settings page",
+    "        fetchEmailSettings();",
+    "    </script>",
+    "</body>",
+    "</html>"
+]
+EMAIL_SETTINGS_TEMPLATE = "\n".join(EMAIL_SETTINGS_TEMPLATE_LINES)
+
+
+# --- Flask Routes ---
+@app.route('/')
+def index():
+    """Serves the main web page."""
+    return render_template_string(HTML_TEMPLATE,
+                                  WEB_UPDATE_INTERVAL_MS=WEB_UPDATE_INTERVAL_MS,
+                                  MEASUREMENT_INTERVAL=MEASUREMENT_INTERVAL, # Pass to JS for graph update interval
+                                  alarm_threshold_mph=alarm_threshold_mph,
+                                  gust_threshold_mph=gust_threshold_mph,
+                                  gust_period_minutes=gust_period_minutes,
+                                  dashboard_title=dashboard_title,
+                                  SENSOR_DIFFERENCE_THRESHOLD_MPH=SENSOR_DIFFERENCE_THRESHOLD_MPH)
+
+@app.route('/email_settings')
+def email_settings_page():
+    """Serves the email settings page."""
+    return render_template_string(EMAIL_SETTINGS_TEMPLATE,
+                                  gust_alert_email_threshold_count=gust_alert_email_threshold_count,
+                                  email_alerts_enabled=email_alerts_enabled)
+
+@app.route('/data')
+def get_data():
+    """Provides the current wind speed data, alarm status, and gust data as JSON."""
+    # Debugging print statement to confirm this endpoint is being accessed
+    print("DEBUG: /data endpoint accessed.")
+    return jsonify(
+        wind_speed_mps_1=round(current_wind_speed_mps_1, 2),
+        wind_speed_mph_1=round(current_wind_speed_mph_1, 2),
+        wind_speed_mps_2=round(current_wind_speed_mps_2, 2),
+        wind_speed_mph_2=round(current_wind_speed_mph_2, 2),
+        wind_speed_mph_avg=round(current_wind_speed_mph_avg, 2),
+        alarm_active=alarm_active,
+        alarm_threshold_mph=alarm_threshold_mph,
+        gust_count=gust_count,
+        gust_period_minutes=gust_period_minutes,
+        email_alert_sent_this_cycle=email_alert_sent_this_cycle, # Flag for modal pop-up
+        email_alert_visual_active=email_alert_visual_active, # New: Flag for persistent pulse
+        email_alerts_enabled=email_alerts_enabled, # Pass toggle status
+        error_s1_avg=error_s1_avg, # New: Sensor error states
+        error_s2_avg=error_s2_avg,
+        error_s1_s2=error_s1_s2,
+        timestamp=time.time()
+    )
+
+@app.route('/historical_data')
+def get_historical_data():
+    """Provides the historical wind speed data as JSON."""
+    # Convert deque to list for JSON serialization
+    return jsonify(list(wind_speed_history))
+
+@app.route('/set_alarm_threshold', methods=['POST'])
+def set_alarm_threshold_route():
+    """Receives and updates the alarm threshold from the web interface."""
+    global alarm_threshold_mph
+    data = request.get_json()
+    new_threshold = data.get('threshold')
+
+    if new_threshold is not None and isinstance(new_threshold, (int, float)) and new_threshold >= 0:
+        alarm_threshold_mph = float(new_threshold)
+        print(f"Alarm threshold updated to: {alarm_threshold_mph} mph")
+        return jsonify(success=True, message="Alarm threshold updated successfully")
+    else:
+        return jsonify(success=False, message="Invalid alarm threshold value"), 400
+
+@app.route('/set_gust_settings', methods=['POST'])
+def set_gust_settings_route():
+    """Receives and updates the gust detection settings from the web interface."""
+    global gust_threshold_mph, gust_period_minutes
+    data = request.get_json()
+    new_threshold = data.get('threshold')
+    new_period = data.get('period')
+
+    updated = False
+    if new_threshold is not None and isinstance(new_threshold, (int, float)) and new_threshold >= 0:
+        gust_threshold_mph = float(new_threshold)
+        updated = True
+    if new_period is not None and isinstance(new_period, int) and 1 <= new_period <= 60: # Period from 1 to 60 minutes
+        gust_period_minutes = new_period
+        updated = True
+
+    if updated:
+        print(f"Gust settings updated: Threshold={gust_threshold_mph} mph, Period={gust_period_minutes} min")
+        return jsonify(success=True, message="Gust settings updated successfully")
+    else:
+        return jsonify(success=False, message="Invalid gust settings provided"), 400
+
+@app.route('/reset_gust_count', methods=['POST'])
+def reset_gust_count_route():
+    """Resets the gust counter to zero."""
+    global gust_count
+    gust_count = 0
+    print("Gust count reset manually.")
+    return jsonify(success=True, message="Gust count reset successfully")
+
+@app.route('/api/email_addresses', methods=['GET', 'POST', 'DELETE'])
+def manage_email_addresses_api():
+    """Manages adding and deleting recipient email addresses."""
+    global alert_email_addresses
+
+    if request.method == 'GET':
+        return jsonify(email_addresses=alert_email_addresses)
+
+    elif request.method == 'POST':
+        data = request.get_json()
+        email = data.get('email')
+        if email and "@" in email and email not in alert_email_addresses:
+            alert_email_addresses.append(email)
+            save_email_addresses()
+            print(f"Added email: {email}")
+            return jsonify(success=True, message="Email added successfully")
+        elif email in alert_email_addresses:
+            return jsonify(success=False, message="Email already exists"), 409
+        else:
+            return jsonify(success=False, message="Invalid email address"), 400
+
+    elif request.method == 'DELETE':
+        data = request.get_json()
+        email = data.get('email')
+        if email and email in alert_email_addresses:
+            alert_email_addresses.remove(email)
+            save_email_addresses()
+            print(f"Removed email: {email}")
+            return jsonify(success=True, message="Email removed successfully")
+        else:
+            return jsonify(success=False, message="Email not found"), 404
+
+@app.route('/api/dashboard_settings', methods=['GET', 'POST'])
+def manage_dashboard_settings_api():
+    """Manages dashboard title, email alert toggle, and email gust threshold."""
+    global dashboard_title, email_alerts_enabled, gust_alert_email_threshold_count
+
+    if request.method == 'GET':
+        return jsonify(
+            dashboard_title=dashboard_title,
+            email_alerts_enabled=email_alerts_enabled,
+            gust_alert_email_threshold_count=gust_alert_email_threshold_count
+        )
+    elif request.method == 'POST':
+        data = request.get_json()
+        updated = False
+
+        if 'dashboard_title' in data:
+            new_title = data['dashboard_title'].strip()
+            if new_title:
+                dashboard_title = new_title
+                updated = True
+            else:
+                return jsonify(success=False, message="Dashboard title cannot be empty"), 400
+
+        if 'email_alerts_enabled' in data:
+            new_state = bool(data['email_alerts_enabled'])
+            if email_alerts_enabled != new_state:
+                email_alerts_enabled = new_state
+                updated = True
+
+        if 'gust_alert_email_threshold_count' in data:
+            new_threshold = int(data['gust_alert_email_threshold_count'])
+            if new_threshold >= 1:
+                gust_alert_email_threshold_count = new_threshold
+                updated = True
+            else:
+                return jsonify(success=False, message="Email alert threshold must be at least 1"), 400
+
+        if updated:
+            save_app_settings()
+            return jsonify(success=True, message="Dashboard settings updated successfully")
+        else:
+            return jsonify(success=False, message="No valid settings provided for update"), 400
+
+
+# --- Main Program Logic ---
+if __name__ == '__main__':
+    print(f"Anemometer monitoring started on GPIO Pins {ANEMOMETER_PIN_1} and {ANEMOMETER_PIN_2} using gpiozero.")
+    print(f"Calculating average wind speed every {MEASUREMENT_INTERVAL} seconds.")
+    print("Starting web server on http://<YourPiIPAddress>:8000")
+    print("Access email settings at http://<YourPiIPAddress>:8000/email_settings")
+    print("Press Ctrl+C to exit.")
+
+    # Load settings on startup
+    load_email_addresses()
+    load_app_settings()
+
+    # Initialize Button objects for both anemometer pins
+    anemometer1 = None
+    anemometer2 = None
+
+    try:
+        anemometer1 = Button(ANEMOMETER_PIN_1, pull_up=True, bounce_time=None)
+        anemometer2 = Button(ANEMOMETER_PIN_2, pull_up=True, bounce_time=None)
+
+        anemometer1.when_pressed = pulse_detected_1
+        anemometer2.when_pressed = pulse_detected_2
+        print("gpiozero event detection enabled for both sensors. Waiting for pulses...")
+
+        calculation_thread = threading.Thread(target=calculate_and_update_wind_speed, daemon=True)
+        calculation_thread.start()
+
+        app.run(host='0.0.0.0', port=8000)
+
+    except KeyboardInterrupt:
+        print("\nExiting program.")
+    finally:
+        if anemometer1:
+            anemometer1.close()
+        if anemometer2:
+            anemometer2.close()
+        print("gpiozero devices closed.")
+        print("Web server stopped.")
+
+
